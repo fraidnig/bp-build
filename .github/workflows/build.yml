@@ -5,58 +5,113 @@ on:
 jobs:
   build:
     runs-on: windows-2025
-    timeout-minutes: 120
+    timeout-minutes: 180
     steps:
       - name: Sistema
         shell: pwsh
         run: |
           (Get-CimInstance Win32_OperatingSystem).Caption
-          (Get-CimInstance Win32_OperatingSystem).Version
           (Get-CimInstance Win32_OperatingSystem).BuildNumber
           Get-PSDrive C | Select-Object @{n='LibreGB';e={[math]::Round($_.Free/1GB,1)}}
+          "7z presente: " + (Test-Path 'C:\Program Files\7-Zip\7z.exe')
+          "EnableLUA: " + (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System').EnableLUA
+          "Usuario: " + [Security.Principal.WindowsIdentity]::GetCurrent().Name
+          "Admin: " + (New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 
       - name: Descargar instalador
         shell: pwsh
         run: |
           $ProgressPreference = 'SilentlyContinue'
-          $url = 'https://download.blackpearlonline.com/downloads/BlackPearlOnline_Setup_1.0.0.exe'
-          curl.exe -sL --retry 3 --retry-delay 5 -o C:\setup.exe $url
-          if (-not (Test-Path C:\setup.exe)) { throw 'descarga fallida' }
+          curl.exe -sL --retry 3 --retry-delay 5 -o C:\setup.exe 'https://download.blackpearlonline.com/downloads/BlackPearlOnline_Setup_1.0.0.exe'
           $len = (Get-Item C:\setup.exe).Length
           "tamano=$len"
-          if ($len -lt 2000000000) { throw 'archivo incompleto' }
+          if ($len -lt 2000000000) { throw 'descarga incompleta' }
 
-      - name: Instalar
+      - name: Instalar como usuario normal
         shell: pwsh
         run: |
-          $p = Start-Process -FilePath 'C:\setup.exe' -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/NOCANCEL','/DIR=C:\Game','/LOG=C:\install.log' -PassThru -Wait
-          "EXITCODE=$($p.ExitCode)"
-          if (Test-Path C:\install.log) {
-            "---- log (ultimas 40 lineas) ----"
-            Get-Content C:\install.log -Tail 40
+          $ErrorActionPreference = 'Continue'
+          $pw   = 'Bp!2026#Runner'
+          $user = 'player'
+          $dest = 'C:\BP\Game'
+
+          # 1) usuario estandar (sin admin)
+          if (-not (Get-LocalUser -Name $user -ErrorAction SilentlyContinue)) {
+            New-LocalUser -Name $user -Password (ConvertTo-SecureString $pw -AsPlainText -Force) -PasswordNeverExpires -Description 'bp build' | Out-Null
           }
-          if (-not (Test-Path C:\Game)) { throw 'NO se creo C:\Game' }
-          $f = Get-ChildItem C:\Game -Recurse -File
-          "RESULTADO archivos=$($f.Count) MB=$([math]::Round(($f | Measure-Object Length -Sum).Sum/1MB,1))"
-          $f | Select-Object -First 25 | ForEach-Object { $_.FullName }
+          try { Remove-LocalGroupMember -Group 'Administrators' -Member $user -ErrorAction Stop; "quitado de Administrators" } catch { "no estaba en Administrators" }
+          $grp = (Get-LocalGroupMember -Group 'Usuarios' -ErrorAction SilentlyContinue) + (Get-LocalGroupMember -Group 'Users' -ErrorAction SilentlyContinue)
+          "grupos del usuario: " + (($grp | Where-Object { $_.Name -like "*$user" } | ForEach-Object { $_.Name }) -join ',')
+
+          # 2) carpeta con permiso para ese usuario
+          New-Item -ItemType Directory -Force -Path $dest | Out-Null
+          icacls 'C:\BP' /grant "${user}:(OI)(CI)M" /T | Out-Null
+
+          $cred  = New-Object System.Management.Automation.PSCredential($user, (ConvertTo-SecureString $pw -AsPlainText -Force))
+          $extra = @('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/NOCANCEL',"/DIR=$dest")
+
+          function Resumen($etiqueta) {
+            $f = @(Get-ChildItem $dest -Recurse -File -ErrorAction SilentlyContinue)
+            $mb = if ($f.Count) { [math]::Round(($f | Measure-Object Length -Sum).Sum/1MB,1) } else { 0 }
+            "$etiqueta -> archivos=$($f.Count) MB=$mb"
+            return $f.Count
+          }
+
+          # --- intento 1: token de usuario estandar ---
+          "== intento 1: Start-Process -Credential ($user) =="
+          $p = Start-Process -FilePath 'C:\setup.exe' -ArgumentList ($extra + "/LOG=C:\BP\i1.log") -Credential $cred -LoadUserProfile -Wait -PassThru
+          "exit=$($p.ExitCode)"
+          if (Test-Path 'C:\BP\i1.log') { Get-Content 'C:\BP\i1.log' | Select-Object -Last 15 }
+          $n = Resumen 'intento 1'
+
+          # --- intento 2: runas /trustlevel (token restringido) ---
+          if ($n -eq 0) {
+            "== intento 2: runas /trustlevel:0x20000 =="
+            $cmd = 'C:\setup.exe ' + (($extra + "/LOG=C:\BP\i2.log") -join ' ')
+            $r = Start-Process -FilePath 'runas.exe' -ArgumentList '/trustlevel:0x20000', $cmd -Wait -PassThru
+            "exit=$($r.ExitCode)"
+            if (Test-Path 'C:\BP\i2.log') { Get-Content 'C:\BP\i2.log' | Select-Object -Last 15 }
+            $n = Resumen 'intento 2'
+          }
+
+          # --- intento 3: PsExec en modo limitado ---
+          if ($n -eq 0) {
+            "== intento 3: PsExec -l =="
+            curl.exe -sL --max-time 120 -o C:\PsExec.exe https://live.sysinternals.com/PsExec.exe
+            "psexec: " + (Test-Path C:\PsExec.exe)
+            & C:\PsExec.exe -accepteula -nobanner -l -u $user -p $pw -w C:\BP C:\setup.exe @extra "/LOG=C:\BP\i3.log" 2>&1 | Select-Object -Last 10
+            Start-Sleep -Seconds 5
+            if (Test-Path 'C:\BP\i3.log') { Get-Content 'C:\BP\i3.log' | Select-Object -Last 15 }
+            $n = Resumen 'intento 3'
+          }
+
+          "== resultado final: $n archivos en $dest =="
+          $f = @(Get-ChildItem $dest -Recurse -File -ErrorAction SilentlyContinue)
+          $f | Sort-Object Length -Descending | Select-Object -First 20 | ForEach-Object { "{0,10} KB  {1}" -f [math]::Round($_.Length/1KB,0), $_.FullName }
+          if ($n -eq 0) { throw 'ningun metodo instalo el juego' }
 
       - name: Liberar espacio
         shell: pwsh
         run: |
           Remove-Item C:\setup.exe -Force -ErrorAction SilentlyContinue
+          Remove-Item C:\PsExec.exe -Force -ErrorAction SilentlyContinue
           Get-PSDrive C | Select-Object @{n='LibreGB';e={[math]::Round($_.Free/1GB,1)}}
 
       - name: Comprimir
         shell: pwsh
         run: |
-          & 'C:\Program Files\7-Zip\7z.exe' a -mx0 -mmt4 C:\game.7z 'C:\Game\*'
-          if (-not (Test-Path C:\game.7z)) { throw 'no se creo el 7z' }
-          Get-ChildItem C:\game.7z | Select-Object Name, @{n='GB';e={[math]::Round($_.Length/1GB,2)}}
+          $z = if (Test-Path 'C:\Program Files\7-Zip\7z.exe') { 'C:\Program Files\7-Zip\7z.exe' } else { '' }
+          if (-not $z) { curl.exe -sL --max-time 120 -o C:\7zr.exe https://www.7-zip.org/a/7zr.exe; $z = 'C:\7zr.exe' }
+          "compresor: $z"
+          & $z a -mx0 -mmt4 C:\bp.7z 'C:\BP\Game\*' | Select-Object -Last 6
+          if (-not (Test-Path C:\bp.7z)) { throw 'no se creo el comprimido' }
+          Get-ChildItem C:\bp.7z | Select-Object Name, @{n='GB';e={[math]::Round($_.Length/1GB,2)}}
+          Get-PSDrive C | Select-Object @{n='LibreGB';e={[math]::Round($_.Free/1GB,1)}}
 
       - name: Subir
         uses: actions/upload-artifact@v4
         with:
           name: blackpearl-game
-          path: C:\game.7z
+          path: C:\bp.7z
           compression-level: 0
-          retention-days: 3
+          retention-days: 2
