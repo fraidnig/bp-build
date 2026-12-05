@@ -1,0 +1,62 @@
+name: build-blackpearl
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-2025
+    timeout-minutes: 120
+    steps:
+      - name: Sistema
+        shell: pwsh
+        run: |
+          (Get-CimInstance Win32_OperatingSystem).Caption
+          (Get-CimInstance Win32_OperatingSystem).Version
+          (Get-CimInstance Win32_OperatingSystem).BuildNumber
+          Get-PSDrive C | Select-Object @{n='LibreGB';e={[math]::Round($_.Free/1GB,1)}}
+
+      - name: Descargar instalador
+        shell: pwsh
+        run: |
+          $ProgressPreference = 'SilentlyContinue'
+          $url = 'https://download.blackpearlonline.com/downloads/BlackPearlOnline_Setup_1.0.0.exe'
+          curl.exe -sL --retry 3 --retry-delay 5 -o C:\setup.exe $url
+          if (-not (Test-Path C:\setup.exe)) { throw 'descarga fallida' }
+          $len = (Get-Item C:\setup.exe).Length
+          "tamano=$len"
+          if ($len -lt 2000000000) { throw 'archivo incompleto' }
+
+      - name: Instalar
+        shell: pwsh
+        run: |
+          $p = Start-Process -FilePath 'C:\setup.exe' -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/NOCANCEL','/DIR=C:\Game','/LOG=C:\install.log' -PassThru -Wait
+          "EXITCODE=$($p.ExitCode)"
+          if (Test-Path C:\install.log) {
+            "---- log (ultimas 40 lineas) ----"
+            Get-Content C:\install.log -Tail 40
+          }
+          if (-not (Test-Path C:\Game)) { throw 'NO se creo C:\Game' }
+          $f = Get-ChildItem C:\Game -Recurse -File
+          "RESULTADO archivos=$($f.Count) MB=$([math]::Round(($f | Measure-Object Length -Sum).Sum/1MB,1))"
+          $f | Select-Object -First 25 | ForEach-Object { $_.FullName }
+
+      - name: Liberar espacio
+        shell: pwsh
+        run: |
+          Remove-Item C:\setup.exe -Force -ErrorAction SilentlyContinue
+          Get-PSDrive C | Select-Object @{n='LibreGB';e={[math]::Round($_.Free/1GB,1)}}
+
+      - name: Comprimir
+        shell: pwsh
+        run: |
+          & 'C:\Program Files\7-Zip\7z.exe' a -mx0 -mmt4 C:\game.7z 'C:\Game\*'
+          if (-not (Test-Path C:\game.7z)) { throw 'no se creo el 7z' }
+          Get-ChildItem C:\game.7z | Select-Object Name, @{n='GB';e={[math]::Round($_.Length/1GB,2)}}
+
+      - name: Subir
+        uses: actions/upload-artifact@v4
+        with:
+          name: blackpearl-game
+          path: C:\game.7z
+          compression-level: 0
+          retention-days: 3
