@@ -13,10 +13,7 @@ jobs:
           (Get-CimInstance Win32_OperatingSystem).Caption
           (Get-CimInstance Win32_OperatingSystem).BuildNumber
           Get-PSDrive C | Select-Object @{n='LibreGB';e={[math]::Round($_.Free/1GB,1)}}
-          "7z presente: " + (Test-Path 'C:\Program Files\7-Zip\7z.exe')
-          "EnableLUA: " + (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System').EnableLUA
-          "Usuario: " + [Security.Principal.WindowsIdentity]::GetCurrent().Name
-          "Admin: " + (New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+          "7z: " + (Test-Path 'C:\Program Files\7-Zip\7z.exe')
 
       - name: Descargar instalador
         shell: pwsh
@@ -31,82 +28,95 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Continue'
-          $pw   = 'Bp!2026#Runner'
-          $user = 'player'
-          $dest = 'C:\BP\Game'
+          $pw = 'Bp!2026#Runner'; $user = 'player'; $dest = 'C:\BP\Game'
 
-          # 1) usuario estandar (sin admin)
           if (-not (Get-LocalUser -Name $user -ErrorAction SilentlyContinue)) {
-            New-LocalUser -Name $user -Password (ConvertTo-SecureString $pw -AsPlainText -Force) -PasswordNeverExpires -Description 'bp build' | Out-Null
+            New-LocalUser -Name $user -Password (ConvertTo-SecureString $pw -AsPlainText -Force) -PasswordNeverExpires -Description 'bp' | Out-Null
           }
-          try { Remove-LocalGroupMember -Group 'Administrators' -Member $user -ErrorAction Stop; "quitado de Administrators" } catch { "no estaba en Administrators" }
-          $grp = (Get-LocalGroupMember -Group 'Usuarios' -ErrorAction SilentlyContinue) + (Get-LocalGroupMember -Group 'Users' -ErrorAction SilentlyContinue)
-          "grupos del usuario: " + (($grp | Where-Object { $_.Name -like "*$user" } | ForEach-Object { $_.Name }) -join ',')
-
-          # 2) carpeta con permiso para ese usuario
+          try { Remove-LocalGroupMember -Group 'Administrators' -Member $user -ErrorAction Stop } catch {}
           New-Item -ItemType Directory -Force -Path $dest | Out-Null
           icacls 'C:\BP' /grant "${user}:(OI)(CI)M" /T | Out-Null
 
-          $cred  = New-Object System.Management.Automation.PSCredential($user, (ConvertTo-SecureString $pw -AsPlainText -Force))
-          $extra = @('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/NOCANCEL',"/DIR=$dest")
+          $cred = New-Object System.Management.Automation.PSCredential($user, (ConvertTo-SecureString $pw -AsPlainText -Force))
 
-          function Resumen($etiqueta) {
+          # crear el perfil del usuario (si no existe, el instalador no arranca bien)
+          $null = Start-Process cmd.exe -Credential $cred -LoadUserProfile -Wait -PassThru `
+                    -ArgumentList '/c','echo ok > "%USERPROFILE%\perfil.txt"'
+          Write-Host ("perfil creado: " + (Test-Path 'C:\Users\player\perfil.txt'))
+
+          $x = '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /NOCANCEL /DIR=C:\BP\Game'
+
+          function Cuenta {
             $f = @(Get-ChildItem $dest -Recurse -File -ErrorAction SilentlyContinue)
             $mb = if ($f.Count) { [math]::Round(($f | Measure-Object Length -Sum).Sum/1MB,1) } else { 0 }
-            "$etiqueta -> archivos=$($f.Count) MB=$mb"
-            return $f.Count
+            Write-Host ("   -> archivos={0} MB={1}" -f $f.Count, $mb)
+            return [int]$f.Count
+          }
+          function VerLog($p) {
+            if (Test-Path $p) { Write-Host "   ---- $p ----"; Get-Content $p | Select-Object -Last 12 | ForEach-Object { Write-Host ("   " + $_) } }
+            else { Write-Host "   (no se creo $p)" }
           }
 
-          # --- intento 1: token de usuario estandar ---
-          "== intento 1: Start-Process -Credential ($user) =="
-          $p = Start-Process -FilePath 'C:\setup.exe' -ArgumentList ($extra + "/LOG=C:\BP\i1.log") -Credential $cred -LoadUserProfile -Wait -PassThru
-          "exit=$($p.ExitCode)"
-          if (Test-Path 'C:\BP\i1.log') { Get-Content 'C:\BP\i1.log' | Select-Object -Last 15 }
-          $n = Resumen 'intento 1'
+          # ---------- metodo 1: tarea programada con permisos limitados ----------
+          Write-Host "== metodo 1: tarea programada (RunLevel Limited) =="
+          $act = New-ScheduledTaskAction -Execute 'C:\setup.exe' -Argument "$x /LOG=C:\BP\i1.log" -WorkingDirectory 'C:\BP'
+          $prn = New-ScheduledTaskPrincipal -UserId $user -LogonType Password -RunLevel Limited
+          $set = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Minutes 60)
+          Register-ScheduledTask -TaskName 'bp1' -Action $act -Principal $prn -Settings $set -User $user -Password $pw -Force | Out-Null
+          Start-ScheduledTask -TaskName 'bp1'
+          $lim = (Get-Date).AddMinutes(45)
+          do { Start-Sleep -Seconds 10; $st = (Get-ScheduledTask -TaskName 'bp1').State } while ($st -eq 'Running' -and (Get-Date) -lt $lim)
+          Write-Host ("   estado={0} resultado={1}" -f $st, (Get-ScheduledTaskInfo -TaskName 'bp1').LastTaskResult)
+          VerLog 'C:\BP\i1.log'
+          $n = Cuenta
 
-          # --- intento 2: runas /trustlevel (token restringido) ---
+          # ---------- metodo 2: Start-Process con credenciales ----------
           if ($n -eq 0) {
-            "== intento 2: runas /trustlevel:0x20000 =="
-            $cmd = 'C:\setup.exe ' + (($extra + "/LOG=C:\BP\i2.log") -join ' ')
-            $r = Start-Process -FilePath 'runas.exe' -ArgumentList '/trustlevel:0x20000', $cmd -Wait -PassThru
-            "exit=$($r.ExitCode)"
-            if (Test-Path 'C:\BP\i2.log') { Get-Content 'C:\BP\i2.log' | Select-Object -Last 15 }
-            $n = Resumen 'intento 2'
+            Write-Host "== metodo 2: Start-Process -Credential =="
+            $p = Start-Process -FilePath 'C:\setup.exe' -ArgumentList ($x.Split(' ') + '/LOG=C:\BP\i2.log') -Credential $cred -LoadUserProfile -Wait -PassThru
+            Write-Host ("   exit=" + $p.ExitCode)
+            VerLog 'C:\BP\i2.log'
+            $n = Cuenta
           }
 
-          # --- intento 3: PsExec en modo limitado ---
+          # ---------- metodo 3: token restringido (runas /trustlevel) ----------
           if ($n -eq 0) {
-            "== intento 3: PsExec -l =="
+            Write-Host "== metodo 3: runas /trustlevel:0x20000 =="
+            $r = Start-Process -FilePath 'runas.exe' -ArgumentList '/trustlevel:0x20000', ("C:\setup.exe $x /LOG=C:\BP\i3.log") -Wait -PassThru
+            Write-Host ("   exit=" + $r.ExitCode)
+            VerLog 'C:\BP\i3.log'
+            $n = Cuenta
+          }
+
+          # ---------- metodo 4: PsExec limitado ----------
+          if ($n -eq 0) {
+            Write-Host "== metodo 4: PsExec -l =="
             curl.exe -sL --max-time 120 -o C:\PsExec.exe https://live.sysinternals.com/PsExec.exe
-            "psexec: " + (Test-Path C:\PsExec.exe)
-            & C:\PsExec.exe -accepteula -nobanner -l -u $user -p $pw -w C:\BP C:\setup.exe @extra "/LOG=C:\BP\i3.log" 2>&1 | Select-Object -Last 10
+            & C:\PsExec.exe -accepteula -nobanner -l -u $user -p $pw -w C:\BP C:\setup.exe ($x.Split(' ')) /LOG=C:\BP\i4.log 2>&1 | Select-Object -Last 8 | ForEach-Object { Write-Host ("   " + $_) }
             Start-Sleep -Seconds 5
-            if (Test-Path 'C:\BP\i3.log') { Get-Content 'C:\BP\i3.log' | Select-Object -Last 15 }
-            $n = Resumen 'intento 3'
+            VerLog 'C:\BP\i4.log'
+            $n = Cuenta
           }
 
-          "== resultado final: $n archivos en $dest =="
-          $f = @(Get-ChildItem $dest -Recurse -File -ErrorAction SilentlyContinue)
-          $f | Sort-Object Length -Descending | Select-Object -First 20 | ForEach-Object { "{0,10} KB  {1}" -f [math]::Round($_.Length/1KB,0), $_.FullName }
+          Write-Host "== TOTAL archivos instalados: $n =="
+          Get-ChildItem $dest -Recurse -File -ErrorAction SilentlyContinue | Sort-Object Length -Descending |
+            Select-Object -First 15 | ForEach-Object { Write-Host ("{0,10} KB  {1}" -f [math]::Round($_.Length/1KB,0), $_.FullName) }
           if ($n -eq 0) { throw 'ningun metodo instalo el juego' }
 
       - name: Liberar espacio
         shell: pwsh
         run: |
-          Remove-Item C:\setup.exe -Force -ErrorAction SilentlyContinue
-          Remove-Item C:\PsExec.exe -Force -ErrorAction SilentlyContinue
+          Remove-Item C:\setup.exe,C:\PsExec.exe -Force -ErrorAction SilentlyContinue
           Get-PSDrive C | Select-Object @{n='LibreGB';e={[math]::Round($_.Free/1GB,1)}}
 
       - name: Comprimir
         shell: pwsh
         run: |
-          $z = if (Test-Path 'C:\Program Files\7-Zip\7z.exe') { 'C:\Program Files\7-Zip\7z.exe' } else { '' }
-          if (-not $z) { curl.exe -sL --max-time 120 -o C:\7zr.exe https://www.7-zip.org/a/7zr.exe; $z = 'C:\7zr.exe' }
-          "compresor: $z"
-          & $z a -mx0 -mmt4 C:\bp.7z 'C:\BP\Game\*' | Select-Object -Last 6
-          if (-not (Test-Path C:\bp.7z)) { throw 'no se creo el comprimido' }
+          $f = @(Get-ChildItem 'C:\BP\Game' -Recurse -File)
+          if ($f.Count -eq 0) { throw 'carpeta del juego vacia' }
+          $z = if (Test-Path 'C:\Program Files\7-Zip\7z.exe') { 'C:\Program Files\7-Zip\7z.exe' } else { curl.exe -sL --max-time 120 -o C:\7zr.exe https://www.7-zip.org/a/7zr.exe; 'C:\7zr.exe' }
+          & $z a -mx0 -mmt4 C:\bp.7z 'C:\BP\Game\*' | Select-Object -Last 5
           Get-ChildItem C:\bp.7z | Select-Object Name, @{n='GB';e={[math]::Round($_.Length/1GB,2)}}
-          Get-PSDrive C | Select-Object @{n='LibreGB';e={[math]::Round($_.Free/1GB,1)}}
 
       - name: Subir
         uses: actions/upload-artifact@v4
