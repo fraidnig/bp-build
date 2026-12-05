@@ -7,14 +7,6 @@ jobs:
     runs-on: windows-2025
     timeout-minutes: 180
     steps:
-      - name: Sistema
-        shell: pwsh
-        run: |
-          (Get-CimInstance Win32_OperatingSystem).Caption
-          (Get-CimInstance Win32_OperatingSystem).BuildNumber
-          Get-PSDrive C | Select-Object @{n='LibreGB';e={[math]::Round($_.Free/1GB,1)}}
-          "servicio seclogon: " + (Get-Service seclogon -ErrorAction SilentlyContinue).Status
-
       - name: Descargar instalador
         shell: pwsh
         run: |
@@ -24,37 +16,35 @@ jobs:
           "tamano=$len"
           if ($len -lt 2000000000) { throw 'descarga incompleta' }
 
-      - name: Preparar usuario sin privilegios
+      - name: Usuario estandar con perfil
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Continue'
+          Start-Service seclogon -ErrorAction SilentlyContinue
           $pw = 'Bp!2026#Runner'; $user = 'player'
           if (-not (Get-LocalUser -Name $user -ErrorAction SilentlyContinue)) {
             New-LocalUser -Name $user -Password (ConvertTo-SecureString $pw -AsPlainText -Force) -PasswordNeverExpires -Description 'bp' | Out-Null
           }
           try { Remove-LocalGroupMember -Group 'Administrators' -Member $user -ErrorAction Stop } catch {}
-
-          # perfil y temporales a mano (aqui estaba el fallo de los 4 intentos)
-          $prof = "C:\Users\$user"
-          foreach ($p in @($prof, "$prof\AppData", "$prof\AppData\Local", "$prof\AppData\Local\Temp", "$prof\AppData\Roaming", 'C:\BP', 'C:\BP\Game')) {
-            New-Item -ItemType Directory -Force -Path $p | Out-Null
-          }
-          icacls $prof /grant "${user}:(OI)(CI)F" /T | Out-Null
+          foreach ($p in @("C:\Users\$user\AppData\Local\Temp","C:\Users\$user\AppData\Roaming",'C:\BP\Game')) { New-Item -ItemType Directory -Force -Path $p | Out-Null }
+          icacls "C:\Users\$user" /grant "${user}:(OI)(CI)F" /T | Out-Null
           icacls 'C:\BP' /grant "${user}:(OI)(CI)F" | Out-Null
-          "perfil: " + (Test-Path "$prof\AppData\Local\Temp")
+          # perfil real (hive + carpetas) ejecutando algo como ese usuario
+          $cred = New-Object System.Management.Automation.PSCredential($user,(ConvertTo-SecureString $pw -AsPlainText -Force))
+          try {
+            $p = Start-Process cmd.exe -Credential $cred -LoadUserProfile -Wait -PassThru -ErrorAction Stop -ArgumentList '/c','whoami > C:\BP\who.txt'
+            "whoami exit=$($p.ExitCode)"
+          } catch { "error al crear perfil: " + $_.Exception.Message }
+          if (Test-Path C:\BP\who.txt) { "whoami: " + (Get-Content C:\BP\who.txt) }
+          "perfil: " + (Test-Path "C:\Users\$user\NTUSER.DAT")
 
-          Start-Service seclogon -ErrorAction SilentlyContinue
-          "seclogon: " + (Get-Service seclogon -ErrorAction SilentlyContinue).Status
-
-          curl.exe -sL --max-time 120 -o C:\PsExec.exe https://live.sysinternals.com/PsExec.exe
-          "psexec: " + (Test-Path C:\PsExec.exe)
-
-      - name: Instalar sin privilegios
+      - name: Instalar
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Continue'
           $pw = 'Bp!2026#Runner'; $user = 'player'; $dest = 'C:\BP\Game'
-          $x  = '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /NOCANCEL /DIR=C:\BP\Game'
+          $args1 = @('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/NOCANCEL','/DIR=C:\BP\Game')
+          $cred = New-Object System.Management.Automation.PSCredential($user,(ConvertTo-SecureString $pw -AsPlainText -Force))
 
           function Cuenta($et) {
             $f = @(Get-ChildItem $dest -Recurse -File -ErrorAction SilentlyContinue)
@@ -63,55 +53,62 @@ jobs:
             return [int]$f.Count
           }
           function VerLog($p) {
-            if (Test-Path $p) {
-              Write-Host "   ---- log ----"
-              Get-Content $p | Select-Object -Last 15 | ForEach-Object { Write-Host ("   " + $_) }
-            } else { Write-Host "   (sin log $p)" }
+            if (Test-Path $p) { Write-Host "   ---- log ----"; Get-Content $p | Select-Object -Last 20 | ForEach-Object { Write-Host ("   " + $_) } }
+            else { Write-Host "   (sin log $p)" }
           }
 
-          # ---- A) PsExec -l: token restringido del usuario actual (perfil ya existe) ----
-          Write-Host "== A) PsExec -l (usuario actual, token limitado) =="
-          & C:\PsExec.exe -accepteula -nobanner -l C:\setup.exe ($x.Split(' ')) /LOG=C:\BP\a.log 2>&1 |
-            Select-Object -Last 6 | ForEach-Object { Write-Host ("   " + $_) }
-          Start-Sleep -Seconds 3
+          # ---- A) token completo de usuario estandar (CreateProcessWithLogon / LOGON_WITH_PROFILE) ----
+          Write-Host "== A) Start-Process -Credential (token completo, sin admin) =="
+          try {
+            $p = Start-Process -FilePath 'C:\setup.exe' -ArgumentList ($args1 + '/LOG=C:\BP\a.log') -Credential $cred -LoadUserProfile -Wait -PassThru -ErrorAction Stop
+            Write-Host ("   exit=" + $p.ExitCode)
+          } catch { Write-Host ("   fallo el arranque: " + $_.Exception.Message) }
           VerLog 'C:\BP\a.log'
           $n = Cuenta 'A'
 
-          # ---- B) tarea programada como 'player' en modo limitado ----
+          # ---- B) igual pero con perfil por defecto del sistema ----
           if ($n -eq 0) {
-            Write-Host "== B) tarea programada RunLevel Limited ($user) =="
-            $act = New-ScheduledTaskAction -Execute 'C:\setup.exe' -Argument "$x /LOG=C:\BP\b.log" -WorkingDirectory 'C:\BP'
-            Register-ScheduledTask -TaskName 'bp1' -Action $act -User $user -Password $pw -RunLevel Limited -Force | Out-Null
-            Start-ScheduledTask -TaskName 'bp1'
-            $lim = (Get-Date).AddMinutes(50)
-            do { Start-Sleep -Seconds 10; $st = (Get-ScheduledTask -TaskName 'bp1').State } while ($st -eq 'Running' -and (Get-Date) -lt $lim)
-            Write-Host ("   estado={0} codigo={1}" -f $st, (Get-ScheduledTaskInfo -TaskName 'bp1').LastTaskResult)
+            Write-Host "== B) Start-Process -Credential sin LoadUserProfile =="
+            try {
+              $p = Start-Process -FilePath 'C:\setup.exe' -ArgumentList ($args1 + '/LOG=C:\BP\b.log') -Credential $cred -Wait -PassThru -ErrorAction Stop
+              Write-Host ("   exit=" + $p.ExitCode)
+            } catch { Write-Host ("   fallo: " + $_.Exception.Message) }
             VerLog 'C:\BP\b.log'
             $n = Cuenta 'B'
           }
 
-          # ---- C) PsExec como 'player' ----
+          # ---- C) schtasks con LIMITED ----
           if ($n -eq 0) {
-            Write-Host "== C) PsExec -l -u $user =="
-            & C:\PsExec.exe -accepteula -nobanner -l -u $user -p $pw -e C:\setup.exe ($x.Split(' ')) /LOG=C:\BP\c.log 2>&1 |
-              Select-Object -Last 6 | ForEach-Object { Write-Host ("   " + $_) }
-            Start-Sleep -Seconds 3
+            Write-Host "== C) schtasks /RL LIMITED =="
+            $tr = ('C:\setup.exe ' + ($args1 -join ' ') + ' /LOG=C:\BP\c.log')
+            schtasks /Create /TN bp1 /TR $tr /SC ONCE /ST 00:00 /RU $user /RP $pw /RL LIMITED /F 2>&1 | ForEach-Object { Write-Host ("   " + $_) }
+            schtasks /Run /TN bp1 2>&1 | ForEach-Object { Write-Host ("   " + $_) }
+            $lim = (Get-Date).AddMinutes(40)
+            do {
+              Start-Sleep -Seconds 10
+              $q = (schtasks /Query /TN bp1 /FO LIST 2>&1) -join ' '
+              $fin = $q -notmatch 'Running|En ejecuci|0x41301'
+            } while (-not $fin -and (Get-Date) -lt $lim)
+            schtasks /Query /TN bp1 /FO LIST /V 2>&1 | Select-String -Pattern 'result|Resultado|estado|Status' | ForEach-Object { Write-Host ("   " + $_) }
             VerLog 'C:\BP\c.log'
             $n = Cuenta 'C'
           }
 
           Write-Host "== TOTAL: $n archivos =="
           Get-ChildItem $dest -Recurse -File -ErrorAction SilentlyContinue | Sort-Object Length -Descending |
-            Select-Object -First 15 | ForEach-Object { Write-Host ("{0,10} KB  {1}" -f [math]::Round($_.Length/1KB,0), $_.FullName) }
-          Write-Host "--- .exe en cualquier lado ---"
-          Get-ChildItem C:\Users\player,C:\BP -Recurse -Filter *.exe -ErrorAction SilentlyContinue |
-            Sort-Object Length -Descending | Select-Object -First 10 | ForEach-Object { Write-Host ("{0,10} KB  {1}" -f [math]::Round($_.Length/1KB,0), $_.FullName) }
+            Select-Object -First 12 | ForEach-Object { Write-Host ("{0,10} KB  {1}" -f [math]::Round($_.Length/1KB,0), $_.FullName) }
+
+          Write-Host "--- eventos de aplicacion recientes ---"
+          Get-WinEvent -LogName Application -MaxEvents 30 -ErrorAction SilentlyContinue |
+            Where-Object { $_.Message -match 'setup|BlackPearl' } |
+            Select-Object -First 6 | ForEach-Object { Write-Host ("   [" + $_.LevelDisplayName + "] " + ($_.Message -split "`n")[0]) }
+
           if ($n -eq 0) { throw 'ningun metodo instalo el juego' }
 
       - name: Liberar espacio
         shell: pwsh
         run: |
-          Remove-Item C:\setup.exe,C:\PsExec.exe -Force -ErrorAction SilentlyContinue
+          Remove-Item C:\setup.exe -Force -ErrorAction SilentlyContinue
           Get-PSDrive C | Select-Object @{n='LibreGB';e={[math]::Round($_.Free/1GB,1)}}
 
       - name: Comprimir
